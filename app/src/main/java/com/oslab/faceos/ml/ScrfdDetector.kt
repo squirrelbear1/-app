@@ -54,11 +54,11 @@ class ScrfdDetector(
     init {
         val t0 = System.currentTimeMillis()
         val bytes = context.assets.open(assetName).use { it.readBytes() }
-        val opts = OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(intraOpThreads)
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+        session = OrtSession.SessionOptions().use { opts ->
+            opts.setIntraOpNumThreads(intraOpThreads)
+            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            env.createSession(bytes, opts)
         }
-        session = env.createSession(bytes, opts)
         inputName = session.inputNames.first()
         outputNames = session.outputNames.toList()
         modelLoadTimeMs = System.currentTimeMillis() - t0
@@ -108,8 +108,7 @@ class ScrfdDetector(
         val inputTensor = OnnxTensor.createTensor(
             env, FloatBuffer.wrap(input), longArrayOf(1, 3, inputSize.toLong(), inputSize.toLong())
         )
-        val outputs: OrtSession.Result = session.run(mapOf(inputName to inputTensor))
-        inputTensor.close()
+        val outputs: OrtSession.Result = inputTensor.use { session.run(mapOf(inputName to it)) }
 
         // ---------- 3. 按输出形状归类：scores[N,1] / bbox[N,4] / kps[N,10] ----------
         val scores = HashMap<Int, FloatArray>()

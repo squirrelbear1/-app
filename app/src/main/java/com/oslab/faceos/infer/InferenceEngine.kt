@@ -77,19 +77,27 @@ class InferenceEngine(context: Context, initialVariant: String = VARIANT_FP32) {
     fun reload(newVariant: String): Boolean {
         if (newVariant == variant) return true
         modelLock.writeLock().lock()
+        var newDet: ScrfdDetector? = null
+        var newRec: EdgeFaceRecognizer? = null
+        var newLive: MiniFasNetDetector? = null
+        var installed = false
         return try {
-            val newDet = ScrfdDetector(appContext, inputSize = detInputSize, assetName = detAsset(newVariant))
-            val newRec = EdgeFaceRecognizer(appContext, assetName = recAsset(newVariant))
-            val newLive = MiniFasNetDetector(appContext, assetName = liveAsset(newVariant))
+            newDet = ScrfdDetector(appContext, inputSize = detInputSize, assetName = detAsset(newVariant))
+            newRec = EdgeFaceRecognizer(appContext, assetName = recAsset(newVariant))
+            newLive = MiniFasNetDetector(appContext, assetName = liveAsset(newVariant))
+            val det = newDet ?: error("new detector missing")
+            val rec = newRec ?: error("new recognizer missing")
+            val live = newLive ?: error("new liveness model missing")
 
             val oldDet = detector
             val oldRec = recognizer
             val oldLive = livenessDetector
-            detector = newDet
-            recognizer = newRec
-            livenessDetector = newLive
+            detector = det
+            recognizer = rec
+            livenessDetector = live
+            installed = true
             variant = newVariant
-            loadTimeMs = newDet.modelLoadTimeMs + newRec.modelLoadTimeMs + newLive.modelLoadTimeMs
+            loadTimeMs = det.modelLoadTimeMs + rec.modelLoadTimeMs + live.modelLoadTimeMs
             resetLivenessHistory()
 
             try {
@@ -101,6 +109,11 @@ class InferenceEngine(context: Context, initialVariant: String = VARIANT_FP32) {
             }
             true
         } catch (t: Throwable) {
+            if (!installed) {
+                newDet?.let { runCatching { it.close() } }
+                newRec?.let { runCatching { it.close() } }
+                newLive?.let { runCatching { it.close() } }
+            }
             Log.w(
                 "InferenceEngine",
                 "reload variant failed: $newVariant, keep current=$variant, reason=${t.javaClass.simpleName}: ${t.message}"
@@ -159,7 +172,7 @@ class InferenceEngine(context: Context, initialVariant: String = VARIANT_FP32) {
     private val pendingRegistration = AtomicReference<RegistrationSnapshot?>(null)
     private val registrationTtlMs = 120_000L
 
-    // ---- 活体连续帧平滑：5 帧窗口、多数投票 + 平均分，减少界面抖动 ----
+    // ---- 活体连续帧平滑：7 帧滑动窗口，中位数分数 + 多数投票，减少界面抖动 ----
     private val liveLock = Any()
     private val liveScores = ArrayDeque<Float>()
     private val liveFlags = ArrayDeque<Boolean>()

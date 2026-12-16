@@ -43,11 +43,11 @@ class MiniFasNetDetector(
     init {
         val t0 = System.currentTimeMillis()
         val bytes = context.assets.open(assetName).use { it.readBytes() }
-        val opts = OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(intraOpThreads)
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+        session = OrtSession.SessionOptions().use { opts ->
+            opts.setIntraOpNumThreads(intraOpThreads)
+            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            env.createSession(bytes, opts)
         }
-        session = env.createSession(bytes, opts)
         inputName = session.inputNames.first()
         outputName = session.outputNames.first()
         modelLoadTimeMs = System.currentTimeMillis() - t0
@@ -84,8 +84,7 @@ class MiniFasNetDetector(
             FloatBuffer.wrap(input),
             longArrayOf(1, 3, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
         )
-        val result = session.run(mapOf(inputName to tensor))
-        tensor.close()
+        val result = tensor.use { session.run(mapOf(inputName to it)) }
         try {
             val out = result.get(outputName).orElse(null) as? OnnxTensor ?: return null
             val logits = FloatArray(3)
