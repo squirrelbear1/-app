@@ -226,52 +226,65 @@ class InferenceEngine(context: Context, initialVariant: String = VARIANT_FP32) {
         serviceRecvTsNs: Long = 0,
         inferStartTsNs: Long = 0
     ): InferenceResult {
+        require(width > 0 && height > 0) { "invalid frame dimensions " + width + "x" + height }
+        require(rotationDegrees in 0..359 && rotationDegrees % 90 == 0) { "invalid rotation " + rotationDegrees }
+        require(width.toLong() * height <= Int.MAX_VALUE / 4 && rgba.size.toLong() == width.toLong() * height * 4) { "invalid RGBA frame length " + rgba.size }
         modelLock.readLock().lock()
         try {
             val entryNs = SystemClock.elapsedRealtimeNanos()
             val t0 = SystemClock.elapsedRealtime()
 
             val raw = rgbaToBitmap(rgba, width, height)
-            val upright = rotate(raw, rotationDegrees)
+            val upright = try {
+                rotate(raw, rotationDegrees)
+            } catch (t: Throwable) {
+                raw.recycle()
+                throw t
+            }
             if (upright !== raw) raw.recycle()
 
-            val w = upright.width
-            val h = upright.height
-            val (detections, detMs) = detector.detect(upright)
+            try {
+                val w = upright.width
+                val h = upright.height
+                val (detections, detMs) = detector.detect(upright)
 
-            var liveMs = 0L
-            var recMs = 0L
-            var largestLive: LivenessResult? = null
-            var embedding: FloatArray? = null
+                var liveMs = 0L
+                var recMs = 0L
+                var largestLive: LivenessResult? = null
+                var embedding: FloatArray? = null
 
-            val n = detections.size
-            val names = Array(n) { "" }
-            val similarities = FloatArray(n)
-            val liveScores = FloatArray(n) { -1f }
-            val liveLabels = Array(n) { "未测" }
-            val hasLiveness = BooleanArray(n)
+                val n = detections.size
+                val names = Array(n) { "" }
+                val similarities = FloatArray(n)
+                val liveScores = FloatArray(n) { -1f }
+                val liveLabels = Array(n) { "未测" }
+                val hasLiveness = BooleanArray(n)
 
-            // 只对面积最大的脸做人脸对齐 + 活体 + 识别（实验允许合理限制单人脸）
-            val largest = detections.maxByOrNull { it.width * it.height }
-            if (largest != null) {
-                val idx = detections.indexOfFirst { it === largest }
+                // 只对面积最大的脸做人脸对齐 + 活体 + 识别（实验允许合理限制单人脸）
+                val largest = detections.maxByOrNull { it.width * it.height }
+                if (largest != null) {
+                    val idx = detections.indexOfFirst { it === largest }
 
-                val tLive = SystemClock.elapsedRealtime()
-                val rawLive = livenessDetector.detect(upright, largest)
-                liveMs = SystemClock.elapsedRealtime() - tLive
-                if (rawLive != null) {
-                    val live = smoothLiveness(rawLive)
-                    largestLive = live
-                    liveScores[idx] = live.score
-                    liveLabels[idx] = live.label
-                    hasLiveness[idx] = true
-                }
+                    val tLive = SystemClock.elapsedRealtime()
+                    val rawLive = livenessDetector.detect(upright, largest)
+                    liveMs = SystemClock.elapsedRealtime() - tLive
+                    if (rawLive != null) {
+                        val live = smoothLiveness(rawLive)
+                        largestLive = live
+                        liveScores[idx] = live.score
+                        liveLabels[idx] = live.label
+                        hasLiveness[idx] = true
+                    }
 
-                val tRec = SystemClock.elapsedRealtime()
-                val aligned = FaceAligner.align(upright, largest.keypoints)
-                if (aligned != null) {
-                    val emb = recognizer.embed(aligned)
-                    aligned.recycle()
+                    val tRec = SystemClock.elapsedRealtime()
+                    val aligned = FaceAligner.align(upright, largest.keypoints)
+                    val emb = aligned?.let { bitmap ->
+                        try {
+                            recognizer.embed(bitmap)
+                        } finally {
+                            bitmap.recycle()
+                        }
+                    }
                     if (emb != null) {
                         embedding = emb
                         val match = gallery.match(emb, Config.RECOGNITION_THRESHOLD)
@@ -280,65 +293,65 @@ class InferenceEngine(context: Context, initialVariant: String = VARIANT_FP32) {
                             similarities[idx] = match.similarity
                         }
                     }
+                    recMs = SystemClock.elapsedRealtime() - tRec
                 }
-                recMs = SystemClock.elapsedRealtime() - tRec
-            }
 
-            if (embedding != null) {
-                synchronized(featureLock) {
-                    featureHistory.addLast(
-                        FrameFeature(seq, embedding, largestLive?.live == true)
-                    )
-                    while (featureHistory.size > featureHistoryMax) {
-                        featureHistory.removeFirst()
+                if (embedding != null) {
+                    synchronized(featureLock) {
+                        featureHistory.addLast(
+                            FrameFeature(seq, embedding, largestLive?.live == true)
+                        )
+                        while (featureHistory.size > featureHistoryMax) {
+                            featureHistory.removeFirst()
+                        }
                     }
                 }
-            }
-            upright.recycle()
-
-            // 展平结果，减少 Binder 序列化开销
-            val boxes = FloatArray(n * 4)
-            val scores = FloatArray(n)
-            val kps = FloatArray(n * 10)
-            for (i in 0 until n) {
-                val d = detections[i]
-                boxes[i * 4] = d.x1
-                boxes[i * 4 + 1] = d.y1
-                boxes[i * 4 + 2] = d.x2
-                boxes[i * 4 + 3] = d.y2
-                scores[i] = d.score
-                for (p in 0 until 5) {
-                    kps[i * 10 + p * 2] = d.keypoints.getOrNull(p)?.x ?: 0f
-                    kps[i * 10 + p * 2 + 1] = d.keypoints.getOrNull(p)?.y ?: 0f
+                // 展平结果，减少 Binder 序列化开销
+                val boxes = FloatArray(n * 4)
+                val scores = FloatArray(n)
+                val kps = FloatArray(n * 10)
+                for (i in 0 until n) {
+                    val d = detections[i]
+                    boxes[i * 4] = d.x1
+                    boxes[i * 4 + 1] = d.y1
+                    boxes[i * 4 + 2] = d.x2
+                    boxes[i * 4 + 3] = d.y2
+                    scores[i] = d.score
+                    for (p in 0 until 5) {
+                        kps[i * 10 + p * 2] = d.keypoints.getOrNull(p)?.x ?: 0f
+                        kps[i * 10 + p * 2 + 1] = d.keypoints.getOrNull(p)?.y ?: 0f
+                    }
                 }
-            }
 
-            val endNs = SystemClock.elapsedRealtimeNanos()
-            return InferenceResult(
-                seq = seq,
-                width = w,
-                height = h,
-                faceCount = n,
-                boxes = boxes,
-                scores = scores,
-                kps = kps,
-                names = names,
-                similarities = similarities,
-                liveScores = liveScores,
-                liveLabels = liveLabels,
-                hasLiveness = hasLiveness,
-                detMs = detMs,
-                liveMs = liveMs,
-                recMs = recMs,
-                totalMs = (endNs - entryNs) / 1_000_000,
-                servicePid = pid,
-                threadName = Thread.currentThread().name,
-                captureTsNs = captureTsNs,
-                submitTsNs = submitTsNs,
-                serviceRecvTsNs = serviceRecvTsNs,
-                inferStartTsNs = if (inferStartTsNs != 0L) inferStartTsNs else entryNs,
-                inferEndTsNs = endNs
-            )
+                val endNs = SystemClock.elapsedRealtimeNanos()
+                return InferenceResult(
+                    seq = seq,
+                    width = w,
+                    height = h,
+                    faceCount = n,
+                    boxes = boxes,
+                    scores = scores,
+                    kps = kps,
+                    names = names,
+                    similarities = similarities,
+                    liveScores = liveScores,
+                    liveLabels = liveLabels,
+                    hasLiveness = hasLiveness,
+                    detMs = detMs,
+                    liveMs = liveMs,
+                    recMs = recMs,
+                    totalMs = (endNs - entryNs) / 1_000_000,
+                    servicePid = pid,
+                    threadName = Thread.currentThread().name,
+                    captureTsNs = captureTsNs,
+                    submitTsNs = submitTsNs,
+                    serviceRecvTsNs = serviceRecvTsNs,
+                    inferStartTsNs = if (inferStartTsNs != 0L) inferStartTsNs else entryNs,
+                    inferEndTsNs = endNs
+                )
+            } finally {
+                upright.recycle()
+            }
         } finally {
             modelLock.readLock().unlock()
         }
@@ -386,10 +399,12 @@ class InferenceEngine(context: Context, initialVariant: String = VARIANT_FP32) {
             pendingRegistration.set(null)
             return false
         }
-        gallery.register(name, snap.embedding)
-        pendingRegistration.set(null)
-        Log.i("InferenceEngine", "register ok: name=$name snapshotSeq=${snap.seq} age=${age}ms")
-        return true
+        val registered = gallery.register(name, snap.embedding)
+        if (registered) {
+            pendingRegistration.set(null)
+            Log.i("InferenceEngine", "register ok: name=$name snapshotSeq=${snap.seq} age=${age}ms")
+        }
+        return registered
     }
 
     /** 用户取消注册对话框时调用，避免旧快照被后续请求误用 */
@@ -400,8 +415,7 @@ class InferenceEngine(context: Context, initialVariant: String = VARIANT_FP32) {
     /** 删除单个模板（PDF 要求“模板删除”，不再只有“全部清空”） */
     fun remove(name: String): Boolean {
         if (name.isBlank()) return false
-        gallery.remove(name)
-        return true
+        return gallery.remove(name)
     }
 
     fun clearGallery(): Boolean {

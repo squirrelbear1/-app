@@ -3,9 +3,6 @@ package com.oslab.faceos.ml
 import android.content.Context
 import android.graphics.Bitmap
 import ai.onnxruntime.OnnxTensor
-import ai.onnxruntime.OrtEnvironment
-import ai.onnxruntime.OrtSession
-import java.nio.FloatBuffer
 import kotlin.math.sqrt
 
 /**
@@ -28,25 +25,11 @@ class EdgeFaceRecognizer(
         private const val INPUT_SIZE = 112
     }
 
-    private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
-    private val session: OrtSession
-    private val inputName: String
-    private val outputName: String
-
-    val modelLoadTimeMs: Long
-
-    init {
-        val t0 = System.currentTimeMillis()
-        val bytes = context.assets.open(assetName).use { it.readBytes() }
-        session = OrtSession.SessionOptions().use { opts ->
-            opts.setIntraOpNumThreads(intraOpThreads)
-            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            env.createSession(bytes, opts)
-        }
-        inputName = session.inputNames.first()
-        outputName = session.outputNames.first()
-        modelLoadTimeMs = System.currentTimeMillis() - t0
-    }
+    private val model = OnnxModel(context, assetName, intraOpThreads)
+    private val session get() = model.session
+    private val inputName get() = model.inputName
+    private val outputName get() = model.outputNames.first()
+    val modelLoadTimeMs get() = model.modelLoadTimeMs
 
     /**
      * @param aligned 已按 ArcFace 模板对齐的 112×112 人脸
@@ -58,19 +41,8 @@ class EdgeFaceRecognizer(
         val pixels = IntArray(plane)
         aligned.getPixels(pixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
 
-        val input = FloatArray(3 * plane)
-        for (i in 0 until plane) {
-            val c = pixels[i]
-            input[i] = (((c shr 16) and 0xFF) - 127.5f) / 128f
-            input[plane + i] = (((c shr 8) and 0xFF) - 127.5f) / 128f
-            input[2 * plane + i] = ((c and 0xFF) - 127.5f) / 128f
-        }
-
-        val tensor = OnnxTensor.createTensor(
-            env,
-            FloatBuffer.wrap(input),
-            longArrayOf(1, 3, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
-        )
+        val input = packNchw(pixels, ChannelOrder.RGB, normalize = true)
+        val tensor = model.tensor(input, longArrayOf(1, 3, INPUT_SIZE.toLong(), INPUT_SIZE.toLong()))
         val result = tensor.use { session.run(mapOf(inputName to it)) }
         try {
             val out = result.get(outputName).orElse(null) as? OnnxTensor ?: return null
@@ -90,6 +62,6 @@ class EdgeFaceRecognizer(
     }
 
     fun close() {
-        session.close()
+        model.close()
     }
 }

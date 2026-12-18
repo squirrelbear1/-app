@@ -4,9 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.util.Log
 import ai.onnxruntime.OnnxTensor
-import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
-import java.nio.FloatBuffer
 
 /**
  * MiniFASNetV2 静默活体检测（Presentation Attack Detection）。
@@ -32,58 +30,38 @@ class MiniFasNetDetector(
         val CLASS_NAMES = arrayOf("PRINT", "LIVE", "REPLAY")
     }
 
-    private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
-    private val session: OrtSession
-    private val inputName: String
-    private val outputName: String
+    private val model = OnnxModel(context, assetName, intraOpThreads)
+    private val session get() = model.session
+    private val inputName get() = model.inputName
+    private val outputName get() = model.outputNames.first()
     private var debugCount = 0
-
-    val modelLoadTimeMs: Long
-
-    init {
-        val t0 = System.currentTimeMillis()
-        val bytes = context.assets.open(assetName).use { it.readBytes() }
-        session = OrtSession.SessionOptions().use { opts ->
-            opts.setIntraOpNumThreads(intraOpThreads)
-            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            env.createSession(bytes, opts)
-        }
-        inputName = session.inputNames.first()
-        outputName = session.outputNames.first()
-        modelLoadTimeMs = System.currentTimeMillis() - t0
-    }
+    val modelLoadTimeMs get() = model.modelLoadTimeMs
 
     fun detect(src: Bitmap, det: FaceDetection): LivenessResult? {
         val crop = FaceAligner.cropSquare(src, det, Config.LIVENESS_CROP_MARGIN) ?: return null
         val debug = (++debugCount % 15 == 0)
-        if (debug) {
-            Log.i(
-                "MiniFAS",
-                "src=${src.width}x${src.height} det=(${det.x1.toInt()},${det.y1.toInt()})-(${det.x2.toInt()},${det.y2.toInt()})" +
-                    " crop=${crop.width}x${crop.height}"
-            )
-        }
-        val scaled = Bitmap.createScaledBitmap(crop, INPUT_SIZE, INPUT_SIZE, true)
-        if (scaled !== crop) crop.recycle()
-
-        val plane = INPUT_SIZE * INPUT_SIZE
-        val pixels = IntArray(plane)
-        scaled.getPixels(pixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
-        scaled.recycle()
-
-        val input = FloatArray(3 * plane)
-        for (i in 0 until plane) {
-            val c = pixels[i]
-            input[i] = (c and 0xFF).toFloat()              // B（保持 0~255，官方实现不做归一化）
-            input[plane + i] = ((c shr 8) and 0xFF).toFloat()   // G
-            input[2 * plane + i] = ((c shr 16) and 0xFF).toFloat()  // R
+        val pixels = try {
+            if (debug) {
+                Log.i(
+                    "MiniFAS",
+                    "src=${src.width}x${src.height} det=(${det.x1.toInt()},${det.y1.toInt()})-(${det.x2.toInt()},${det.y2.toInt()})" +
+                        " crop=${crop.width}x${crop.height}"
+                )
+            }
+            val scaled = Bitmap.createScaledBitmap(crop, INPUT_SIZE, INPUT_SIZE, true)
+            try {
+                val output = IntArray(INPUT_SIZE * INPUT_SIZE)
+                scaled.getPixels(output, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
+                output
+            } finally {
+                if (scaled !== crop) scaled.recycle()
+            }
+        } finally {
+            crop.recycle()
         }
 
-        val tensor = OnnxTensor.createTensor(
-            env,
-            FloatBuffer.wrap(input),
-            longArrayOf(1, 3, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
-        )
+        val input = packNchw(pixels, ChannelOrder.BGR, normalize = false)
+        val tensor = model.tensor(input, longArrayOf(1, 3, INPUT_SIZE.toLong(), INPUT_SIZE.toLong()))
         val result = tensor.use { session.run(mapOf(inputName to it)) }
         try {
             val out = result.get(outputName).orElse(null) as? OnnxTensor ?: return null
@@ -129,6 +107,6 @@ class MiniFasNetDetector(
     }
 
     fun close() {
-        session.close()
+        model.close()
     }
 }

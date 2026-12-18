@@ -27,28 +27,22 @@ class FaceGallery(context: Context) {
     @Volatile
     private var cache: List<Entry>? = null
 
+    @Volatile
+    private var storageCorrupted = false
+
     @Synchronized
     fun entries(): List<Entry> {
         cache?.let { return it }
         val raw = prefs.getString(KEY_ENTRIES, null)
         if (raw == null) {
+            storageCorrupted = false
             cache = emptyList()
             return emptyList()
         }
-        val list = try {
-            val arr = JSONArray(raw)
-            (0 until arr.length()).mapNotNull { i ->
-                val obj = arr.getJSONObject(i)
-                val name = obj.getString("name")
-                val embArr = obj.getJSONArray("embedding")
-                val emb = FloatArray(embArr.length()) { embArr.getDouble(it).toFloat() }
-                if (emb.size == EdgeFaceRecognizer.EMBEDDING_SIZE) Entry(name, emb) else null
-            }
-        } catch (e: Exception) {
-            emptyList()
-        }
-        cache = list
-        return list
+        val parsed = parseEntries(raw)
+        storageCorrupted = parsed.hasMalformedEntries
+        cache = parsed.entries
+        return parsed.entries
     }
 
     @Synchronized
@@ -59,46 +53,54 @@ class FaceGallery(context: Context) {
 
     /** 注册/覆盖一个姓名的模板 */
     @Synchronized
-    fun register(name: String, embedding: FloatArray) {
-        val list = entries().filter { it.name != name }.toMutableList()
-        list.add(Entry(name, embedding.copyOf()))
-        val arr = JSONArray()
-        for (e in list) {
-            val obj = JSONObject()
-            obj.put("name", e.name)
-            obj.put("embedding", JSONArray(e.embedding.map { it.toDouble() }))
-            arr.put(obj)
-        }
-        prefs.edit().putString(KEY_ENTRIES, arr.toString()).apply()
-        cache = null
+    fun register(name: String, embedding: FloatArray): Boolean {
+        if (name.isBlank() || !isValidEmbedding(embedding)) return false
+        val list = entries()
+        if (storageCorrupted) return false
+        val updated = list.filter { it.name != name }.toMutableList()
+        updated.add(Entry(name, embedding.copyOf()))
+        save(updated)
+        return true
     }
 
     @Synchronized
-    fun remove(name: String) {
-        val list = entries().filter { it.name != name }
-        cache = null
-        if (list.isEmpty()) {
+    fun remove(name: String): Boolean {
+        if (name.isBlank()) return false
+        val list = entries()
+        if (storageCorrupted) return false
+        val updated = list.filter { it.name != name }
+        if (updated.isEmpty()) {
             prefs.edit().remove(KEY_ENTRIES).apply()
-            return
+            cache = emptyList()
+        } else {
+            save(updated)
         }
-        val arr = JSONArray()
-        for (e in list) {
-            val obj = JSONObject()
-            obj.put("name", e.name)
-            obj.put("embedding", JSONArray(e.embedding.map { it.toDouble() }))
-            arr.put(obj)
-        }
-        prefs.edit().putString(KEY_ENTRIES, arr.toString()).apply()
+        return true
     }
 
     @Synchronized
     fun clear() {
-        cache = null
         prefs.edit().remove(KEY_ENTRIES).apply()
+        storageCorrupted = false
+        cache = emptyList()
+    }
+
+    private fun save(entries: List<Entry>) {
+        val arr = JSONArray()
+        for (entry in entries) {
+            val obj = JSONObject()
+            obj.put("name", entry.name)
+            obj.put("embedding", JSONArray(entry.embedding.map { it.toDouble() }))
+            arr.put(obj)
+        }
+        prefs.edit().putString(KEY_ENTRIES, arr.toString()).apply()
+        storageCorrupted = false
+        cache = entries
     }
 
     /** 1:1 匹配：返回最相似且超过阈值的模板 */
     fun match(embedding: FloatArray, threshold: Float = Config.RECOGNITION_THRESHOLD): Match? {
+        if (!isValidEmbedding(embedding) || !threshold.isFinite()) return null
         var best: Entry? = null
         var bestSim = -1f
         for (e in entries()) {
@@ -113,6 +115,45 @@ class FaceGallery(context: Context) {
     }
 
     companion object {
+        internal data class ParseResult<T>(val entries: List<T>, val hasMalformedEntries: Boolean)
+
+        internal fun parseEntries(raw: String): ParseResult<Entry> {
+            val arr = try {
+                JSONArray(raw)
+            } catch (e: Exception) {
+                return ParseResult(emptyList(), hasMalformedEntries = true)
+            }
+            return parseRecords(arr.length()) { i ->
+                val obj = arr.getJSONObject(i)
+                val name = obj.getString("name")
+                val embArr = obj.getJSONArray("embedding")
+                if (name.isBlank() || embArr.length() != EdgeFaceRecognizer.EMBEDDING_SIZE) return@parseRecords null
+                val emb = FloatArray(EdgeFaceRecognizer.EMBEDDING_SIZE) { index ->
+                    embArr.getDouble(index).toFloat()
+                }
+                if (isValidEmbedding(emb)) Entry(name, emb) else null
+            }
+        }
+
+        internal fun <T> parseRecords(count: Int, parse: (Int) -> T?): ParseResult<T> {
+            var malformed = false
+            val entries = (0 until count).mapNotNull { index ->
+                try {
+                    parse(index) ?: run {
+                        malformed = true
+                        null
+                    }
+                } catch (e: Exception) {
+                    malformed = true
+                    null
+                }
+            }
+            return ParseResult(entries, hasMalformedEntries = malformed)
+        }
+
+        internal fun isValidEmbedding(embedding: FloatArray): Boolean =
+            embedding.size == EdgeFaceRecognizer.EMBEDDING_SIZE && embedding.all { it.isFinite() }
+
         private const val PREFS = "face_gallery"
         private const val KEY_ENTRIES = "entries"
     }

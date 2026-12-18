@@ -5,9 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.PointF
 import android.os.SystemClock
 import ai.onnxruntime.OnnxTensor
-import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
-import java.nio.FloatBuffer
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
@@ -39,30 +37,11 @@ class ScrfdDetector(
         private const val NUM_ANCHORS = 2
     }
 
-    private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
-    private val session: OrtSession
-    private val inputName: String
-    private val outputNames: List<String>
-
-    /** 最近一次预处理使用的缩放/填充，用于把模型坐标还原到原图坐标 */
-    private var scale = 1f
-    private var padX = 0f
-    private var padY = 0f
-
-    val modelLoadTimeMs: Long
-
-    init {
-        val t0 = System.currentTimeMillis()
-        val bytes = context.assets.open(assetName).use { it.readBytes() }
-        session = OrtSession.SessionOptions().use { opts ->
-            opts.setIntraOpNumThreads(intraOpThreads)
-            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            env.createSession(bytes, opts)
-        }
-        inputName = session.inputNames.first()
-        outputNames = session.outputNames.toList()
-        modelLoadTimeMs = System.currentTimeMillis() - t0
-    }
+    private val model = OnnxModel(context, assetName, intraOpThreads)
+    private val session get() = model.session
+    private val inputName get() = model.inputName
+    private val outputNames get() = model.outputNames
+    val modelLoadTimeMs get() = model.modelLoadTimeMs
 
     /**
      * @param bitmap 已旋转为正向的 ARGB_8888 分析帧
@@ -74,11 +53,11 @@ class ScrfdDetector(
         // ---------- 1. 预处理：letterbox 缩放到 640x640，归一化为 NCHW ----------
         val srcW = bitmap.width
         val srcH = bitmap.height
-        scale = min(inputSize.toFloat() / srcW, inputSize.toFloat() / srcH)
+        val scale = min(inputSize.toFloat() / srcW, inputSize.toFloat() / srcH)
         val newW = (srcW * scale).toInt().coerceAtLeast(1)
         val newH = (srcH * scale).toInt().coerceAtLeast(1)
-        padX = (inputSize - newW) / 2f
-        padY = (inputSize - newH) / 2f
+        val padX = (inputSize - newW) / 2f
+        val padY = (inputSize - newH) / 2f
 
         val pixels = IntArray(srcW * srcH)
         bitmap.getPixels(pixels, 0, srcW, 0, 0, srcW, srcH)
@@ -105,9 +84,7 @@ class ScrfdDetector(
         }
 
         // ---------- 2. 推理 ----------
-        val inputTensor = OnnxTensor.createTensor(
-            env, FloatBuffer.wrap(input), longArrayOf(1, 3, inputSize.toLong(), inputSize.toLong())
-        )
+        val inputTensor = model.tensor(input, longArrayOf(1, 3, inputSize.toLong(), inputSize.toLong()))
         val outputs: OrtSession.Result = inputTensor.use { session.run(mapOf(inputName to it)) }
 
         // ---------- 3. 按输出形状归类：scores[N,1] / bbox[N,4] / kps[N,10] ----------
@@ -220,7 +197,7 @@ class ScrfdDetector(
     }
 
     fun close() {
-        session.close()
+        model.close()
     }
 
     /** 计算模型输入为 640 时各 stride 的 anchor 数（供文档/调试展示） */

@@ -2,7 +2,6 @@ package com.oslab.faceos.ml
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.PointF
@@ -87,49 +86,41 @@ object FaceAligner {
      * 活体检测用的裁剪：以 bbox 中心为中心、按 [margin] 倍**长边**裁剪成正方形
      * （MiniFASNet 官方推理实现：`scale = min(imgH/boxH, imgW/boxW, 2.7)`，保持 bbox 长边比例）。
      *
-     * 贴边时不再把宽高截成不相等再拉伸，而是补黑边成正方形，避免活体输入变形。
+     * 贴近图像边缘时平移裁剪框，保持正方形输入和原有活体模型预处理。
      */
     fun cropSquare(src: Bitmap, det: FaceDetection, margin: Float): Bitmap? {
-        val cx = det.centerX
-        val cy = det.centerY
-        var side = maxOf(det.width, det.height) * margin
-        if (side < 1f) return null
-        side = side.coerceAtMost(minOf(src.width, src.height).toFloat())
-        val sideInt = side.toInt().coerceAtLeast(1)
-
-        val left = (cx - sideInt / 2f).toInt()
-            .coerceIn(0, (src.width - sideInt).coerceAtLeast(0))
-        val top = (cy - sideInt / 2f).toInt()
-            .coerceIn(0, (src.height - sideInt).coerceAtLeast(0))
-
-        val out = Bitmap.createBitmap(sideInt, sideInt, Bitmap.Config.ARGB_8888)
+        val window = squareCropWindow(
+            src.width, src.height, det.centerX, det.centerY, maxOf(det.width, det.height) * margin
+        ) ?: return null
+        val out = Bitmap.createBitmap(window.side, window.side, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
         canvas.drawColor(Color.BLACK)
 
-        val sx1 = left.coerceAtLeast(0)
-        val sy1 = top.coerceAtLeast(0)
-        val sx2 = (left + sideInt).coerceAtMost(src.width)
-        val sy2 = (top + sideInt).coerceAtMost(src.height)
+        val sx1 = window.left.coerceAtLeast(0)
+        val sy1 = window.top.coerceAtLeast(0)
+        val sx2 = (window.left + window.side).coerceAtMost(src.width)
+        val sy2 = (window.top + window.side).coerceAtMost(src.height)
         if (sx2 > sx1 && sy2 > sy1) {
             val srcRect = Rect(sx1, sy1, sx2, sy2)
-            val dstRect = Rect(sx1 - left, sy1 - top, sx2 - left, sy2 - top)
+            val dstRect = Rect(sx1 - window.left, sy1 - window.top, sx2 - window.left, sy2 - window.top)
             canvas.drawBitmap(src, srcRect, dstRect, Paint(Paint.FILTER_BITMAP_FLAG))
         }
         return out
     }
 
-    /**
-     * 活体检测用的裁剪（旧版，非方形，保留以兼容对照实验）。
-     */
+    /** Legacy rectangular crop retained for source and binary API compatibility. */
     fun cropWithMargin(src: Bitmap, det: FaceDetection, margin: Float): Bitmap? {
+        if (src.width <= 0 || src.height <= 0 || !margin.isFinite() || margin <= 0f) return null
         val cx = det.centerX
         val cy = det.centerY
         val halfW = det.width * margin / 2f
         val halfH = det.height * margin / 2f
+        if (!halfW.isFinite() || !halfH.isFinite()) return null
         val left = (cx - halfW).toInt().coerceIn(0, src.width - 1)
         val top = (cy - halfH).toInt().coerceIn(0, src.height - 1)
         val right = (cx + halfW).toInt().coerceIn(left + 1, src.width)
         val bottom = (cy + halfH).toInt().coerceIn(top + 1, src.height)
         return Bitmap.createBitmap(src, left, top, right - left, bottom - top)
     }
+
 }

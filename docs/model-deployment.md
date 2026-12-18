@@ -12,7 +12,8 @@
 | `models/minifasnet_v2.onnx` | MiniFASNetV2 活体检测 | 1×3×80×80 **BGR**，像素值 0~255 | 3 类 logits（PRINT / LIVE / REPLAY） | `MiniFasNetDetector` |
 
 所有模型通过 ONNX Runtime Android 以 CPU 推理执行，Session 默认 `intraOpThreads = 2`；
-模型文件放在 `app/src/main/assets/models/`，首次使用时从 assets 读入内存创建 Session。
+模型文件放在 `app/src/main/assets/models/`，由 `ml/OnnxModel.kt` 统一从 assets 加载并管理 Session。
+RGB/BGR 通道排列与归一化也集中在 `packNchw`，保留各模型原有的输入约定。
 
 ## 2. 单帧处理流水线
 
@@ -26,7 +27,7 @@ CameraX ImageAnalysis
                       letterbox 到 S×S，RGB 归一化，输出按 stride 解码 + NMS
                  3. 取面积最大的一张脸：
                       a. MiniFasNetDetector.detect
-                         - 以检测框中心按长边 × 2.7 裁剪成正方形（贴边补黑边，不变形）
+                         - 以检测框中心按长边 × 2.7 裁剪成正方形，尺寸受图像短边限制，贴近边缘时将窗口平移到图像内
                          - 缩放到 80×80，按 BGR 顺序、保持 0~255 送入模型
                          - softmax 后 liveScore = probs[1]
                          - 7 帧滑动窗口：中位数 ≥ 0.50 且至少 4 帧判活

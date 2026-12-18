@@ -37,6 +37,11 @@ import java.util.concurrent.atomic.AtomicLong
 class InferenceService : Service() {
 
     companion object {
+        internal fun isValidFrame(width: Int, height: Int, rgbaSize: Int, rotation: Int): Boolean =
+            width in 1..480 && height in 1..360 &&
+                rgbaSize.toLong() == width.toLong() * height * 4 &&
+                rotation in 0..359 && rotation % 90 == 0
+
         private const val TAG = "InferenceService"
         private const val QUEUE_CAPACITY = 8
         private const val DEFAULT_WORKERS = 2
@@ -217,12 +222,22 @@ class InferenceService : Service() {
             return
         }
         val data = msg.data ?: return
-        val rgba = data.getByteArray(Msg.K_RGBA) ?: return
+        val rgba = data.getByteArray(Msg.K_RGBA) ?: run {
+            dropped.incrementAndGet()
+            return
+        }
+        val width = data.getInt(Msg.K_W)
+        val height = data.getInt(Msg.K_H)
+        val rotation = data.getInt(Msg.K_ROT)
+        if (!isValidFrame(width, height, rgba.size, rotation)) {
+            dropped.incrementAndGet()
+            return
+        }
         val task = FrameTask(
             data = rgba,
-            width = data.getInt(Msg.K_W),
-            height = data.getInt(Msg.K_H),
-            rotation = data.getInt(Msg.K_ROT),
+            width = width,
+            height = height,
+            rotation = rotation,
             seq = data.getLong(Msg.K_SEQ),
             captureTsNs = data.getLong(Msg.K_CAP_TS, 0L),
             submitTsNs = data.getLong(Msg.K_SUB_TS, 0L),
